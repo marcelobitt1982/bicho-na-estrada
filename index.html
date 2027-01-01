@@ -127,8 +127,9 @@
     <button class="bigBtn" id="startBtn">Começar a atravessar!</button>
     <p class="how">Desvia dos carros, caminhões, ônibus e motos.<br>
       Espera na calçada e entra pela portinha da casa.<br>
+      Na largada e na casinha, o bicho faz o barulho dele!<br>
       Tu tens <b>5 vidas</b> — se atropelar, volta lá pra baixo!</p>
-    <div class="ver">Bicho na Estrada · v1</div>
+    <div class="ver">Bicho na Estrada · v4</div>
   </section>
 
   <!-- JOGO -->
@@ -234,7 +235,200 @@ function beep(freq,dur,type,delay,vol){
 }
 function sndHop(){ beep(520,.09,"triangle",0,.08); beep(780,.08,"triangle",.05,.06); }
 function sndHit(){ beep(220,.25,"sawtooth",0,.16); beep(140,.35,"sawtooth",.1,.16); }
-function sndWin(){ [523,659,784,1047,784,1047].forEach(function(f,i){beep(f,.22,"triangle",i*.13,.15);}); }
+function sndWin(delay){ [523,659,784,1047,784,1047].forEach(function(f,i){beep(f,.22,"triangle",(delay||0)+i*.13,.15);}); }
+
+/* ---------- barulho de cada bicho: na largada e ao chegar na casinha ---------- */
+function ensureAudio(){
+  if(!soundOn) return null;
+  try{
+    if(!audioCtx) audioCtx=new (window.AudioContext||window.webkitAudioContext)();
+    if(audioCtx.state==="suspended") audioCtx.resume();
+    return audioCtx;
+  }catch(e){ return null; }
+}
+/* Síntese dos bichos: fonte com harmônicos (dente-de-serra) passando por
+   formantes — as ressonâncias da boca/garganta que fazem a gente reconhecer
+   "au", "miáu", "có" e "mé" — mais o ruído do ataque de cada um. */
+var masterOut=null, noiseBuf=null;
+function audioOut(ac){
+  if(!masterOut){
+    var comp=ac.createDynamicsCompressor();
+    comp.threshold.value=-14; comp.knee.value=18; comp.ratio.value=8;
+    comp.attack.value=0.003; comp.release.value=0.18;
+    masterOut=ac.createGain(); masterOut.gain.value=0.62;
+    masterOut.connect(comp); comp.connect(ac.destination);
+  }
+  return masterOut;
+}
+function getNoise(ac){
+  if(!noiseBuf){
+    noiseBuf=ac.createBuffer(1,ac.sampleRate,ac.sampleRate);
+    var d=noiseBuf.getChannelData(0);
+    for(var i=0;i<d.length;i++) d[i]=Math.random()*2-1;
+  }
+  return noiseBuf;
+}
+/* curva por pontos [segundo, valor] ('lin' = reta, senão exponencial) */
+function shape(param,t,points){
+  param.setValueAtTime(Math.max(points[0][1],0.0001),t+points[0][0]);
+  for(var i=1;i<points.length;i++){
+    var v=Math.max(points[i][1],0.0001), when=t+points[i][0];
+    if(points[i][2]==="lin") param.linearRampToValueAtTime(v,when);
+    else param.exponentialRampToValueAtTime(v,when);
+  }
+}
+/* voz do bicho: pitch deslizando + formantes deslizando + envelope */
+function voice(ac,t,dur,pitchPts,formants,ampPts,opts){
+  opts=opts||{};
+  var src=ac.createOscillator(); src.type="sawtooth";
+  shape(src.frequency,t,pitchPts);
+  var out=ac.createGain(); out.gain.value=0.0001;
+  shape(out.gain,t,ampPts);
+  /* corpo grave direto (peito do bicho) */
+  var body=ac.createBiquadFilter(); body.type="lowpass";
+  body.frequency.value=opts.body||900; body.Q.value=0.5;
+  var bodyGain=ac.createGain(); bodyGain.gain.value=opts.bodyGain||0.4;
+  src.connect(body); body.connect(bodyGain); bodyGain.connect(out);
+  /* formantes em paralelo */
+  formants.forEach(function(f){
+    var bp=ac.createBiquadFilter(); bp.type="bandpass"; bp.Q.value=f.q;
+    shape(bp.frequency,t,f.pts);
+    var fg=ac.createGain(); fg.gain.value=f.gain;
+    src.connect(bp); bp.connect(fg); fg.connect(out);
+  });
+  /* uma oitava abaixo, pra dar peso (latido) */
+  if(opts.subGain){
+    var sub=ac.createOscillator(); sub.type="square";
+    shape(sub.frequency,t,pitchPts.map(function(p){return [p[0],p[1]/2];}));
+    var subF=ac.createBiquadFilter(); subF.type="lowpass"; subF.frequency.value=420;
+    var subG=ac.createGain(); subG.gain.value=opts.subGain;
+    sub.connect(subF); subF.connect(subG); subG.connect(out);
+    sub.start(t); sub.stop(t+dur+0.05);
+  }
+  /* vibrato na altura (gato, cabra) */
+  if(opts.vibrato){
+    var vlfo=ac.createOscillator(); vlfo.type="sine";
+    vlfo.frequency.value=opts.vibrato.rate;
+    var vgain=ac.createGain(); vgain.gain.value=0;
+    shape(vgain.gain,t,opts.vibrato.depthPts);
+    vlfo.connect(vgain); vgain.connect(src.frequency);
+    vlfo.start(t); vlfo.stop(t+dur+0.05);
+  }
+  /* tremido no volume (o mééé da cabra) */
+  var dest=audioOut(ac);
+  if(opts.tremolo){
+    var trem=ac.createGain(); trem.gain.value=1-opts.tremolo.depth/2;
+    var tlfo=ac.createOscillator(); tlfo.type="sine";
+    tlfo.frequency.value=opts.tremolo.rate;
+    var tgain=ac.createGain(); tgain.gain.value=0;
+    shape(tgain.gain,t,opts.tremolo.depthPts);
+    tlfo.connect(tgain); tgain.connect(trem.gain);
+    out.connect(trem); trem.connect(dest);
+    tlfo.start(t); tlfo.stop(t+dur+0.05);
+  }else{
+    out.connect(dest);
+  }
+  src.start(t); src.stop(t+dur+0.05);
+}
+/* ruído filtrado: sopro do latido, clique do có, respiração */
+function noiseHit(ac,t,dur,type,freqPts,q,ampPts){
+  var src=ac.createBufferSource(); src.buffer=getNoise(ac); src.loop=true;
+  src.playbackRate.value=0.9+Math.random()*0.2;
+  var f=ac.createBiquadFilter(); f.type=type; f.Q.value=q;
+  shape(f.frequency,t,freqPts);
+  var g=ac.createGain(); g.gain.value=0.0001;
+  shape(g.gain,t,ampPts);
+  src.connect(f); f.connect(g); g.connect(audioOut(ac));
+  src.start(t,Math.random()*0.5); src.stop(t+dur+0.05);
+}
+function bark(ac,t,scale,peak){
+  var dur=0.25;
+  voice(ac,t,dur,
+    [[0,300*scale],[0.02,440*scale],[0.07,385*scale],[0.16,225*scale],[0.25,150*scale]],
+    [ {pts:[[0,560],[0.05,880],[0.14,700],[0.25,430]],q:1.6,gain:2.6},   /* "a" abrindo e fechando */
+      {pts:[[0,1450],[0.06,1180],[0.25,820]],q:2.4,gain:1.8},
+      {pts:[[0,2650],[0.25,1950]],q:3,gain:0.9} ],
+    [[0,0.0001],[0.006,peak,"lin"],[0.05,peak*0.8],[0.13,peak*0.42],[0.2,peak*0.14],[0.25,0.0001]],
+    {body:720,bodyGain:0.55,subGain:0.32});
+  /* o sopro explosivo do latido */
+  noiseHit(ac,t,0.14,"bandpass",[[0,1900],[0.12,900]],0.8,
+    [[0,0.0001],[0.004,0.5,"lin"],[0.05,0.2],[0.14,0.0001]]);
+  noiseHit(ac,t,0.09,"lowpass",[[0,320],[0.09,180]],0.6,
+    [[0,0.0001],[0.004,0.4,"lin"],[0.09,0.0001]]);
+}
+function cluck(ac,t,base,dur,peak){
+  voice(ac,t,dur,
+    [[0,base],[dur*0.3,base*0.82],[dur,base*0.48]],
+    [ {pts:[[0,1180],[dur,820]],q:2,gain:2.4},
+      {pts:[[0,2550],[dur,1850]],q:3,gain:1.1} ],
+    [[0,0.0001],[0.005,peak,"lin"],[dur*0.4,peak*0.55],[dur,0.0001]],
+    {body:950,bodyGain:0.35});
+  noiseHit(ac,t,0.04,"bandpass",[[0,2900],[0.04,2200]],1,
+    [[0,0.0001],[0.003,0.34,"lin"],[0.04,0.0001]]);
+}
+function sndAnimal(id){
+  if(!soundOn) return 0;
+  var ac=ensureAudio(); if(!ac) return 0;
+  var t0=ac.currentTime+0.02;
+  if(id==="cachorro"){                 /* au! au! curto, seco, inconfundível */
+    bark(ac,t0,1,0.95);
+    bark(ac,t0+0.36,0.92,1);
+    return 0.75;
+  }
+  if(id==="gato"){                     /* mi-áááu, formantes deslizando */
+    voice(ac,t0,1.05,
+      [[0,520],[0.15,765],[0.35,925],[0.55,880],[0.8,640],[1.05,430]],
+      [ {pts:[[0,320],[0.2,460],[0.45,830],[0.75,620],[1.05,345]],q:2,gain:2.8},
+        {pts:[[0,2350],[0.2,1900],[0.45,1250],[0.75,950],[1.05,765]],q:2.6,gain:1.7},
+        {pts:[[0,3100],[0.5,2600],[1.05,2200]],q:3.5,gain:0.7} ],
+      [[0,0.0001],[0.09,0.55],[0.3,0.88],[0.6,0.82],[0.9,0.45],[1.05,0.0001]],
+      {body:1150,bodyGain:0.4,
+       vibrato:{rate:5.5,depthPts:[[0,0.0001],[0.35,10],[0.7,16],[1.05,5]]}});
+    noiseHit(ac,t0,1.05,"bandpass",[[0,1900],[0.5,1500],[1.05,1100]],0.7,
+      [[0,0.0001],[0.25,0.05],[0.7,0.045],[1.05,0.0001]]);
+    return 1.15;
+  }
+  if(id==="galinha"){                  /* có có có có có có! */
+    var starts=[0,0.15,0.3,0.44,0.59,0.75];
+    starts.forEach(function(s,i){
+      var last=i===starts.length-1;
+      cluck(ac,t0+s,790+i*28,last?0.17:0.1,last?0.95:0.85);
+    });
+    return 1.0;
+  }
+  if(id==="cabra"){                    /* méééé tremido */
+    voice(ac,t0,1.15,
+      [[0,485],[0.18,595],[0.6,565],[0.95,505],[1.15,415]],
+      [ {pts:[[0,625],[0.5,685],[1.15,545]],q:2.2,gain:2.6},
+        {pts:[[0,1860],[0.5,1960],[1.15,1660]],q:2.8,gain:1.6},
+        {pts:[[0,2660],[1.15,2420]],q:3.5,gain:0.8} ],
+      [[0,0.0001],[0.07,0.82],[0.3,0.92],[0.9,0.76],[1.15,0.0001]],
+      {body:1020,bodyGain:0.4,
+       vibrato:{rate:23,depthPts:[[0,0.0001],[0.16,17],[0.95,17],[1.15,4]]},
+       tremolo:{rate:23,depth:0.62,depthPts:[[0,0.0001],[0.16,0.31],[0.95,0.31],[1.15,0.0001]]}});
+    noiseHit(ac,t0,1.15,"bandpass",[[0,1500],[1.15,1200]],0.8,
+      [[0,0.0001],[0.2,0.045],[0.9,0.04],[1.15,0.0001]]);
+    return 1.25;
+  }
+  if(id==="cobra"){                    /* ssssss */
+    var ac=ensureAudio(); if(!ac) return 0;
+    var dur=0.95, t=ac.currentTime;
+    var buffer=ac.createBuffer(1,Math.round(ac.sampleRate*dur),ac.sampleRate);
+    var data=buffer.getChannelData(0);
+    for(var j=0;j<data.length;j++) data[j]=(Math.random()*2-1)*0.7;
+    var src=ac.createBufferSource(); src.buffer=buffer;
+    var hp=ac.createBiquadFilter(); hp.type="highpass"; hp.frequency.value=4500;
+    var g=ac.createGain();
+    g.gain.setValueAtTime(0.0001,t);
+    g.gain.exponentialRampToValueAtTime(0.20,t+0.12);
+    g.gain.setValueAtTime(0.20,t+dur-0.25);
+    g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+    src.connect(hp); hp.connect(g); g.connect(ac.destination);
+    src.start(t); src.stop(t+dur);
+    return 1.0;
+  }
+  return 0;
+}
 function sndBump(){ beep(180,.12,"square",0,.08); }
 
 /* ---------- fases ---------- */
@@ -327,6 +521,7 @@ function startGame(){
   $("overOverlay").classList.remove("show");
   buildPhase(phase); updateHUD(); resize();
   state="playing";
+  sndAnimal(selected.id);   /* au au! miau! có có có! — antes de sair */
   toast("Atravessa até a casinha!");
 }
 function toMenu(){
@@ -336,7 +531,7 @@ function toMenu(){
   gameEl.style.display="none";
   menuEl.style.display="flex";
 }
-$("startBtn").addEventListener("click",function(){ beep(784,.12,"triangle"); startGame(); });
+$("startBtn").addEventListener("click",startGame);
 $("menuBtn").addEventListener("click",toMenu);
 Array.prototype.forEach.call(document.querySelectorAll("[data-tomenu]"),function(b){
   b.addEventListener("click",toMenu);
@@ -351,6 +546,7 @@ $("nextBtn").addEventListener("click",function(){
   $("winOverlay").classList.remove("show");
   buildPhase(phase); updateHUD();
   state="playing";
+  sndAnimal(selected.id);
   toast("Fase "+phase+" — mais rápido!");
 });
 $("retryBtn").addEventListener("click",function(){
@@ -358,6 +554,7 @@ $("retryBtn").addEventListener("click",function(){
   $("overOverlay").classList.remove("show");
   buildPhase(phase); updateHUD();
   state="playing";
+  sndAnimal(selected.id);
   toast("De novo! Tu consegues!");
 });
 
@@ -375,7 +572,9 @@ function onHit(){
   }
 }
 function onWin(){
-  state="win"; winTimer=0.55; sndWin();
+  state="win"; winTimer=0.55;
+  var wait=sndAnimal(selected.id);   /* o bicho faz o barulho dele... */
+  sndWin(wait ? wait*0.85 : 0);      /* ...e depois vem a musiquinha da vitória */
   if(navigator.vibrate) navigator.vibrate([60,40,60,40,140]);
 }
 function showWin(){
